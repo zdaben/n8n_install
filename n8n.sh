@@ -1,7 +1,7 @@
 #!/bin/bash
 #=================================================================#
 #  System Required: Debian 12+ / Ubuntu 22+                       #
-#  Description: n8n CLI Management Tool (V2.5 Enterprise Final)   #
+#  Description: n8n CLI Management Tool (V3.0 Enterprise Final)   #
 #  Author: zdaben (https://github.com/zdaben/n8n_install)         #
 #=================================================================#
 
@@ -156,26 +156,60 @@ download_i18n_patch() {
     fi
 }
 
-# --- 4. 显式动态管理 Compose 文件的 UI 挂载（彻底杜绝跨版本残留） ---
+# --- 4. 显式动态管理 Compose 文件的 UI 挂载（兼容 1.x/2.x 与 3.x+ .pnpm 路径，杜绝跨版本残留） ---
 set_i18n_mount() {
     local ENABLE="$1"
+    local TVERSION="${2:-3.0.0}"
+    local MAJOR_VER="${TVERSION%%.*}"
     local COMPOSE_FILE="${N8N_DIR}/docker-compose.yml"
     [ ! -f "$COMPOSE_FILE" ] && return 0
 
     # 清理所有历史挂载行
     sed -i '/n8n_ui\/dist:/d' "$COMPOSE_FILE"
 
-    # 同时挂载真实 pnpm 目录与标准目录（兼容所有 1.x 与 2.x 版本镜像）
     if [ "$ENABLE" = "true" ]; then
-        sed -i '/- .\/n8n_files:\/files/a\      - ./n8n_ui/dist:/usr/local/lib/node_modules/n8n/node_modules/.pnpm/n8n-editor-ui@file+packages+frontend+editor-ui/node_modules/n8n-editor-ui/dist\n      - ./n8n_ui/dist:/usr/local/lib/node_modules/n8n/node_modules/n8n-editor-ui/dist' "$COMPOSE_FILE"
+        local PNPM_UI_PATH="/usr/local/lib/node_modules/n8n/node_modules/.pnpm/n8n-editor-ui@file+packages+frontend+editor-ui/node_modules/n8n-editor-ui/dist"
+        if [[ "$MAJOR_VER" =~ ^[0-9]+$ ]] && [ "$MAJOR_VER" -ge 3 ]; then
+            PNPM_UI_PATH="/usr/local/lib/node_modules/n8n/node_modules/.pnpm/n8n-editor-ui@file++++home+runner+_work+n8n+n8n+packages+frontend+editor-ui/node_modules/n8n-editor-ui/dist"
+        fi
+        sed -i "/- \.\/n8n_files:\/files/a\\      - ./n8n_ui/dist:${PNPM_UI_PATH}\\n      - ./n8n_ui/dist:/usr/local/lib/node_modules/n8n/node_modules/n8n-editor-ui/dist" "$COMPOSE_FILE"
     fi
 }
 
-# --- 5. 服务健康就绪探针 (最长等待 60s) ---
+# --- 4b. 升级至 n8n 3.x+ 时自动补齐 Compose 兼容性配置 ---
+ensure_v3_compose_compat() {
+    local TVERSION="${1:-3.0.0}"
+    local MAJOR_VER="${TVERSION%%.*}"
+    local COMPOSE_FILE="${N8N_DIR}/docker-compose.yml"
+    [ ! -f "$COMPOSE_FILE" ] && return 0
+    [[ "$MAJOR_VER" =~ ^[0-9]+$ ]] && [ "$MAJOR_VER" -ge 3 ] || return 0
+
+    # 1. 提高 Node 堆内存上限 (512 -> 1024)，避免 3.x Task Runner / 并发任务 OOM
+    sed -i 's/NODE_OPTIONS=--max-old-space-size=512/NODE_OPTIONS=--max-old-space-size=1024/g' "$COMPOSE_FILE"
+
+    # 2. 补充 N8N_RUNNERS_TASK_TIMEOUT=600 (3.x 默认值从 300s 降至 60s)
+    if ! grep -q 'N8N_RUNNERS_TASK_TIMEOUT=' "$COMPOSE_FILE"; then
+        if grep -q 'NODE_OPTIONS=' "$COMPOSE_FILE"; then
+            sed -i '/NODE_OPTIONS=/a\      - N8N_RUNNERS_TASK_TIMEOUT=600' "$COMPOSE_FILE"
+        elif grep -q 'TZ=' "$COMPOSE_FILE"; then
+            sed -i '/TZ=/a\      - N8N_RUNNERS_TASK_TIMEOUT=600' "$COMPOSE_FILE"
+        fi
+    fi
+
+    # 3. 清理 1.0+ 已废弃的 Basic Auth 环境变量
+    sed -i '/N8N_BASIC_AUTH_ACTIVE=/d;/N8N_BASIC_AUTH_USER=/d;/N8N_BASIC_AUTH_PASSWORD=/d' "$COMPOSE_FILE"
+
+    # 4. 修复镜像内缺少 curl 导致的健康检查失败，改为 wget
+    if grep -q '"curl", "-f", "http://localhost:5678/healthz"' "$COMPOSE_FILE"; then
+        sed -i 's~\["CMD", "curl", "-f", "http://localhost:5678/healthz"\]~["CMD-SHELL", "wget -qO- http://localhost:5678/healthz >/dev/null || exit 1"]~g' "$COMPOSE_FILE"
+    fi
+}
+
+# --- 5. 服务健康就绪探针 (最长等待 120s，适配 3.x 首次迁移耗时) ---
 wait_for_n8n() {
     local PORT="$1"
     echo -e "${GREEN}==> 正在等待 n8n 服务健康就绪...${PLAIN}"
-    for i in $(seq 1 30); do
+    for i in $(seq 1 60); do
         if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
             echo -e "${GREEN}n8n 健康检查通过！${PLAIN}"
             return 0
@@ -195,18 +229,17 @@ cmd_show_panel() {
     local PORT=$(grep -oE '127\.0\.0\.1:[0-9]+' "${N8N_DIR}/docker-compose.yml" | cut -d':' -f2 | head -n 1 || echo "5678")
 
     echo -e "\n${GREEN}===========================================================${PLAIN}"
-    echo -e "${GREEN}n8n 管理面板 (V2.5 Enterprise)${PLAIN}"
+    echo -e "${GREEN}n8n 管理面板 (V3.0 Enterprise)${PLAIN}"
     echo -e "-----------------------------------------------------------"
     echo -e "访问地址: ${YELLOW}https://${DOMAIN}${PLAIN}"
-    echo -e "管理账号: ${CYAN}admin${PLAIN}"
-    echo -e "管理密码: ${CYAN}********${PLAIN} ${YELLOW}(运行 'n8n secrets' 查看明文)${PLAIN}"
+    echo -e "登录账号: ${CYAN}浏览器首次访问时在 Web 界面注册 Owner 账号${PLAIN}"
     echo -e "加密密钥: ${CYAN}********${PLAIN} ${YELLOW}(运行 'n8n secrets' 查看明文)${PLAIN}"
     echo -e "内部端口: ${CYAN}${PORT}${PLAIN}"
     echo -e "-----------------------------------------------------------"
     echo -e "常用指令:"
     echo -e "  ${YELLOW}n8n status${PLAIN}    - 查看服务状态与资源占用"
     echo -e "  ${YELLOW}n8n update${PLAIN}    - 升级引擎 (支持双层安全回滚)"
-    echo -e "  ${YELLOW}n8n secrets${PLAIN}   - 查看明文账号、密码与加密密钥"
+    echo -e "  ${YELLOW}n8n secrets${PLAIN}   - 查看加密密钥明文 (N8N_ENCRYPTION_KEY)"
     echo -e "  ${YELLOW}n8n restart${PLAIN}   - 重启容器服务"
     echo -e "  ${YELLOW}n8n backup${PLAIN}    - 立即全量备份 (含数据、UI 与配置)"
     echo -e "  ${YELLOW}n8n recover${PLAIN}   - 从历史归档中安全恢复 (带防误删保护)"
@@ -220,13 +253,14 @@ cmd_secrets() {
         echo -e "${RED}错误：配置文件不存在。${PLAIN}"
         exit 1
     fi
-    local PASS=$(grep -E 'N8N_BASIC_AUTH_PASSWORD=' "${N8N_DIR}/docker-compose.yml" | cut -d'=' -f2 | tr -d '"\r ')
-    local KEY=$(grep -E 'N8N_ENCRYPTION_KEY=' "${N8N_DIR}/docker-compose.yml" | cut -d'=' -f2 | tr -d '"\r ')
+    local PASS=$(grep -E 'N8N_BASIC_AUTH_PASSWORD=' "${N8N_DIR}/docker-compose.yml" | cut -d'=' -f2 | tr -d '"\r ' || true)
+    local KEY=$(grep -E 'N8N_ENCRYPTION_KEY=' "${N8N_DIR}/docker-compose.yml" | cut -d'=' -f2 | tr -d '"\r ' || true)
     
     echo -e "\n${YELLOW}=== [敏感信息] n8n 核心凭据 ===${PLAIN}"
-    echo -e "管理账号: ${CYAN}admin${PLAIN}"
-    echo -e "管理密码: ${CYAN}${PASS}${PLAIN}"
     echo -e "加密密钥: ${CYAN}${KEY}${PLAIN}"
+    if [ -n "$PASS" ]; then
+        echo -e "遗留密码: ${CYAN}${PASS}${PLAIN} ${YELLOW}(旧版 Basic Auth，n8n 1.0+ 已停用)${PLAIN}"
+    fi
     echo -e "================================\n"
 }
 
@@ -278,11 +312,10 @@ cmd_install() {
     mkdir -p "${N8N_DIR}/n8n_data" "${N8N_DIR}/n8n_files" "${N8N_DIR}/n8n_ui" "${BACKUP_DIR}"
     chown -R 1000:1000 "${N8N_DIR}/n8n_data" "${N8N_DIR}/n8n_files" "${N8N_DIR}/n8n_ui"
 
-    local OLD_DOMAIN="" OLD_PORT="" OLD_KEY="" OLD_PASS=""
+    local OLD_DOMAIN="" OLD_PORT="" OLD_KEY=""
     if [ -f "${N8N_DIR}/docker-compose.yml" ]; then
         OLD_DOMAIN=$(grep -E 'N8N_HOST=' "${N8N_DIR}/docker-compose.yml" | cut -d'=' -f2 | tr -d '"\r ' || true)
         OLD_KEY=$(grep -E 'N8N_ENCRYPTION_KEY=' "${N8N_DIR}/docker-compose.yml" | cut -d'=' -f2 | tr -d '"\r ' || true)
-        OLD_PASS=$(grep -E 'N8N_BASIC_AUTH_PASSWORD=' "${N8N_DIR}/docker-compose.yml" | cut -d'=' -f2 | tr -d '"\r ' || true)
         OLD_PORT=$(grep -oE '127\.0\.0\.1:[0-9]+' "${N8N_DIR}/docker-compose.yml" | cut -d':' -f2 | head -n 1 || true)
     fi
 
@@ -294,7 +327,6 @@ cmd_install() {
     N8N_PORT=${INPUT_PORT:-${OLD_PORT:-5678}}
 
     RANDOM_KEY=${OLD_KEY:-$(tr -dc 'a-z0-9' </dev/urandom | head -c 32)}
-    BASIC_AUTH_PASS=${OLD_PASS:-$(tr -dc 'a-z0-9' </dev/urandom | head -c 12)}
 
     # 安装版本决策：优先安装汉化支持的最新稳定版
     local TARGET_VERSION
@@ -319,9 +351,15 @@ services:
     logging:
       driver: "json-file"
       options: { max-size: "50m", max-file: "5" }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
     environment:
       - TZ=Asia/Shanghai
-      - NODE_OPTIONS=--max-old-space-size=512
+      - NODE_OPTIONS=--max-old-space-size=1024
+      - N8N_RUNNERS_TASK_TIMEOUT=600
       - N8N_HOST=${DOMAIN}
       - N8N_PORT=5678
       - N8N_PROTOCOL=https
@@ -331,12 +369,10 @@ services:
       - N8N_DEFAULT_LOCALE=zh-CN
       - N8N_ENCRYPTION_KEY=${RANDOM_KEY}
       - N8N_METRICS=true
+      - N8N_BINARY_DATA_MODE=filesystem
       - EXECUTIONS_DATA_PRUNE=true
       - EXECUTIONS_DATA_MAX_AGE=72
       - EXECUTIONS_DATA_PRUNE_MAX_COUNT=20000
-      - N8N_BASIC_AUTH_ACTIVE=true
-      - N8N_BASIC_AUTH_USER=admin
-      - N8N_BASIC_AUTH_PASSWORD=${BASIC_AUTH_PASS}
     volumes:
       - ./n8n_data:/home/node/.n8n
       - ./n8n_files:/files
@@ -347,10 +383,10 @@ EOF
         tar -xzf /tmp/editor-ui.tar.gz -C "${N8N_DIR}/n8n_ui"
         chown -R 1000:1000 "${N8N_DIR}/n8n_ui"
         rm -f /tmp/editor-ui.tar.gz
-        set_i18n_mount true
+        set_i18n_mount true "$TARGET_VERSION"
     else
         echo -e "${YELLOW}降级提示：当前版本未命中汉化包，系统将安全使用官方原生 UI。${PLAIN}"
-        set_i18n_mount false
+        set_i18n_mount false "$TARGET_VERSION"
     fi
 
     cd "${N8N_DIR}" && $DOCKER_COMPOSE_CMD pull && $DOCKER_COMPOSE_CMD up -d
@@ -483,14 +519,15 @@ cmd_update() {
         tar -xzf /tmp/editor-ui.tar.gz -C "${N8N_DIR}/n8n_ui"
         chown -R 1000:1000 "${N8N_DIR}/n8n_ui"
         rm -f /tmp/editor-ui.tar.gz
-        set_i18n_mount true
+        set_i18n_mount true "$TARGET_VERSION"
     else
         echo -e "${YELLOW}升级提示：正在移除汉化 UI 挂载，使用官方原生界面...${PLAIN}"
         rm -rf "${N8N_DIR}/n8n_ui/dist"
-        set_i18n_mount false
+        set_i18n_mount false "$TARGET_VERSION"
     fi
 
-    # 5. 更新 compose 文件版本并拉取部署
+    # 5. 3.x+ 兼容性自动补齐并更新 compose 文件版本拉取部署
+    ensure_v3_compose_compat "$TARGET_VERSION"
     sed -i "s|image: n8nio/n8n:.*|image: n8nio/n8n:${TARGET_VERSION}|g" "${N8N_DIR}/docker-compose.yml"
     cd "${N8N_DIR}" && $DOCKER_COMPOSE_CMD pull && $DOCKER_COMPOSE_CMD up -d
 
