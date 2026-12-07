@@ -567,7 +567,12 @@ cmd_update() {
     fi
 
     rm -rf "${ROLLBACK_DIR}"
-    docker image prune -f
+    echo -e "${GREEN}==> 正在清理旧版闲置 n8nio/n8n 镜像及悬空层...${PLAIN}"
+    docker images --format '{{.Repository}}:{{.Tag}}' \
+        | grep -E '^(n8nio/n8n:|blowsnow/n8n-chinese:)' \
+        | grep -v "^n8nio/n8n:${TARGET_VERSION}$" \
+        | xargs -r docker rmi 2>/dev/null || true
+    docker image prune -f || true
     echo -e "${GREEN}升级完成且健康检查通过！当前运行版本: ${CYAN}v${TARGET_VERSION}${PLAIN}"
 }
 
