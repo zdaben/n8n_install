@@ -55,20 +55,82 @@ get_chinese_latest_version() {
     echo "$VER"
 }
 
-# --- 2. 严格读取官方 dist-tags (Stable 轨道) ---
+# --- 2. 严格读取官方 Stable 轨道最新版本 (适配 n8n 3.x+) ---
 get_official_latest_version() {
     local VER=""
 
-    # 优先源: 官方 npm dist-tags 中的 stable 轨道，回落 latest
-    VER=$(curl -fsSL --connect-timeout 5 --max-time 10 "https://registry.npmjs.org/-/package/n8n/dist-tags" 2>/dev/null \
-        | jq -r '.stable // .latest // empty' 2>/dev/null || true)
+    # 优先源 1: Docker Hub n8nio/n8n:stable 镜像 digest 匹配具体版本号 (免 GitHub API 限流，且保证镜像已就绪)
+    local STABLE_DIGEST
+    STABLE_DIGEST=$(curl -fsSL --connect-timeout 5 --max-time 10 \
+        "https://hub.docker.com/v2/repositories/n8nio/n8n/tags/stable" 2>/dev/null \
+        | jq -r '.digest // empty' 2>/dev/null || true)
+    if [ -n "$STABLE_DIGEST" ]; then
+        VER=$(curl -fsSL --connect-timeout 5 --max-time 10 \
+            "https://hub.docker.com/v2/repositories/n8nio/n8n/tags?page_size=100&name=." 2>/dev/null \
+            | jq -r --arg d "$STABLE_DIGEST" '[.results[] | select(.digest == $d and (.name | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")))] | .[].name' 2>/dev/null \
+            | sort -V | tail -n1 || true)
+    fi
 
-    # 备用源: GitHub Releases 正式版本过滤
+    # 备用源 2: GitHub Releases "stable" 别名 Release 解析
     if [ -z "$VER" ]; then
-        VER=$(curl -fsSL --connect-timeout 5 --max-time 10 -H "Accept: application/vnd.github.v3+json" "https://api.github.com/repos/n8n-io/n8n/releases" 2>/dev/null \
-            | jq -r '[.[] | select(.prerelease == false and (.tag_name | contains("alpha") or contains("beta") | not))] | .[0].tag_name' 2>/dev/null \
-            | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' \
-            | head -n1 || true)
+        local STABLE_REL
+        STABLE_REL=$(curl -fsSL --connect-timeout 5 --max-time 10 -H "Accept: application/vnd.github.v3+json" \
+            "https://api.github.com/repos/n8n-io/n8n/releases/tags/stable" 2>/dev/null || true)
+        if [ -n "$STABLE_REL" ]; then
+            VER=$(echo "$STABLE_REL" \
+                | jq -r '.target_commitish // empty' 2>/dev/null \
+                | grep -oE '^release/[0-9]+\.[0-9]+\.[0-9]+$' \
+                | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' \
+                | head -n1 || true)
+            if [ -z "$VER" ]; then
+                VER=$(echo "$STABLE_REL" \
+                    | jq -r '.body // empty' 2>/dev/null \
+                    | grep -oE '(n8n@|\[)[0-9]+\.[0-9]+\.[0-9]+' \
+                    | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' \
+                    | head -n1 || true)
+            fi
+        fi
+    fi
+
+    # 备用源 3: GitHub Releases 列表过滤 n8n@X.Y.Z 并按语义版本号排序取最新
+    if [ -z "$VER" ]; then
+        VER=$(curl -fsSL --connect-timeout 5 --max-time 10 -H "Accept: application/vnd.github.v3+json" \
+            "https://api.github.com/repos/n8n-io/n8n/releases?per_page=30" 2>/dev/null \
+            | jq -r '[.[] | select(.prerelease == false and (.tag_name | test("^n8n@[0-9]+\\.[0-9]+\\.[0-9]+$")))] | .[].tag_name' 2>/dev/null \
+            | sed 's/^n8n@//' \
+            | sort -V | tail -n1 || true)
+    fi
+
+    # 备用源 4: 若主机存在 git，通过 ls-remote 解析 refs/tags/stable
+    if [ -z "$VER" ] && command -v git >/dev/null 2>&1; then
+        local TAG_REFS
+        TAG_REFS=$(git ls-remote --tags https://github.com/n8n-io/n8n.git 2>/dev/null || true)
+        if [ -n "$TAG_REFS" ]; then
+            VER=$(echo "$TAG_REFS" | awk '
+                {
+                    sha = $1; ref = $2
+                    if (ref == "refs/tags/stable^{}") stable_peeled = sha
+                    else if (ref == "refs/tags/stable") stable_raw = sha
+                    else if (ref ~ /^refs\/tags\/n8n@[0-9]+\.[0-9]+\.[0-9]+\^\{\}$/) {
+                        v = ref; sub(/^refs\/tags\/n8n@/, "", v); sub(/\^\{\}$/, "", v)
+                        peeled[v] = sha
+                    }
+                    else if (ref ~ /^refs\/tags\/n8n@[0-9]+\.[0-9]+\.[0-9]+$/) {
+                        v = ref; sub(/^refs\/tags\/n8n@/, "", v)
+                        raw[v] = sha
+                    }
+                }
+                END {
+                    target = (stable_peeled != "" ? stable_peeled : stable_raw)
+                    if (target != "") {
+                        for (v in raw) {
+                            c = (v in peeled ? peeled[v] : raw[v])
+                            if (c == target) print v
+                        }
+                    }
+                }
+            ' | sort -V | tail -n1 || true)
+        fi
     fi
 
     if [ -z "$VER" ]; then
